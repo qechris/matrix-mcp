@@ -29,6 +29,7 @@ use matrix_sdk::{
                 profile::{AvatarUrl, DisplayName},
                 receipt::create_receipt::v3::ReceiptType,
                 room::{create_room, Visibility},
+                space::{get_hierarchy, SpaceHierarchyRoomsChunk},
                 uiaa,
             },
             error::ErrorKind,
@@ -48,14 +49,18 @@ use matrix_sdk::{
             },
             AnySyncMessageLikeEvent, AnySyncTimelineEvent, InitialStateEvent, SyncMessageLikeEvent,
         },
+        room::RoomType,
         EventId, OwnedEventId, OwnedUserId, RoomId, RoomOrAliasId, UserId,
     },
     store::RoomLoadSettings,
-    Client, Room, RoomMemberships, SessionMeta, SessionTokens,
+    Client, HttpError, Room, RoomMemberships, RoomState, SessionMeta, SessionTokens,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
+
+use crate::auto_join::{self, AutoJoin, AutoJoinReport};
+use crate::watch::channel_attr;
 
 /// How long a single `sync_once` is allowed to run before we give up.
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -132,6 +137,8 @@ pub struct MatrixManager {
     /// Serialises `bootstrap_cross_signing`, so two calls can't each create an
     /// identity and overwrite one another.
     cross_signing_lock: tokio::sync::Mutex<()>,
+    /// Auto-join allowlists and remembered failures; `None` when unconfigured.
+    auto_join: Option<AutoJoin>,
 }
 
 impl MatrixManager {
@@ -187,6 +194,7 @@ impl MatrixManager {
             pending_verification: RwLock::new(None),
             pending_sas: RwLock::new(None),
             cross_signing_lock: tokio::sync::Mutex::new(()),
+            auto_join: AutoJoin::from_env(),
         })
     }
 
@@ -1228,6 +1236,7 @@ impl MatrixManager {
                 "room_id": room.room_id().to_string(),
                 "name": name,
                 "topic": room.topic(),
+                "is_space": room.is_space(),
                 "encryption": format!("{:?}", room.encryption_state()),
             }));
         }
@@ -1965,6 +1974,158 @@ impl MatrixManager {
             .await
             .context("failed to join room")?;
         Ok(joined.room_id().to_string())
+    }
+
+    /// List rooms the account has been invited to but not yet joined. Names
+    /// and inviter ids are untrusted and truncated.
+    pub async fn list_invites(&self) -> Result<Value> {
+        let client = self.connected_client().await?;
+        let _ = self.sync().await;
+
+        let mut invites = Vec::new();
+        for room in client.invited_rooms() {
+            let inviter = room
+                .invite_details()
+                .await
+                .ok()
+                .map(|d| channel_attr(d.inviter_id.as_str()));
+            invites.push(json!({
+                "room_id": room.room_id().to_string(),
+                "name": room.name().map(|n| channel_attr(&n)),
+                "is_space": room.is_space(),
+                "is_direct": room.is_direct().await.unwrap_or(false),
+                "inviter": inviter,
+            }));
+        }
+        Ok(json!({ "count": invites.len(), "invites": invites }))
+    }
+
+    /// Walk a space's hierarchy and return the rooms in it (the space itself
+    /// first), flagging which ones this account has already joined. Names and
+    /// topics are untrusted and truncated.
+    pub async fn get_space_children(&self, space_id: &str) -> Result<Value> {
+        let client = self.connected_client().await?;
+        let space_id =
+            RoomId::parse(space_id).map_err(|e| anyhow!("invalid room id '{space_id}': {e}"))?;
+        let (rooms, more) = Self::space_hierarchy(&client, &space_id)
+            .await
+            .context("failed to fetch space hierarchy")?;
+        let rooms: Vec<Value> = rooms
+            .iter()
+            .map(|chunk| {
+                let s = &chunk.summary;
+                json!({
+                    "room_id": s.room_id.to_string(),
+                    "name": s.name.as_deref().map(channel_attr),
+                    "topic": s.topic.as_deref().map(channel_attr),
+                    "is_space": s.room_type == Some(RoomType::Space),
+                    "join_rule": s.join_rule.as_str(),
+                    "joined_members": u64::from(s.num_joined_members),
+                    "joined": client
+                        .get_room(&s.room_id)
+                        .is_some_and(|r| r.state() == RoomState::Joined),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "space_id": space_id.to_string(),
+            "count": rooms.len(),
+            "rooms": rooms,
+            "truncated": more,
+        }))
+    }
+
+    /// Fetch up to [`auto_join::MAX_HIERARCHY_PAGES`] pages of `/hierarchy`
+    /// for a space. The flag is true when more pages were left unread.
+    async fn space_hierarchy(
+        client: &Client,
+        space_id: &RoomId,
+    ) -> Result<(Vec<SpaceHierarchyRoomsChunk>, bool), HttpError> {
+        let mut rooms = Vec::new();
+        let mut from = None;
+        for _ in 0..auto_join::MAX_HIERARCHY_PAGES {
+            let mut request = get_hierarchy::v1::Request::new(space_id.to_owned());
+            request.from = from;
+            let response = client.send(request).await?;
+            rooms.extend(response.rooms);
+            match response.next_batch {
+                Some(next) => from = Some(next),
+                None => return Ok((rooms, false)),
+            }
+        }
+        Ok((rooms, true))
+    }
+
+    pub fn auto_join_configured(&self) -> bool {
+        self.auto_join.is_some()
+    }
+
+    /// Accept pending invites from allowlisted users (never DMs), then join
+    /// the rooms inside the configured spaces. Joins at most
+    /// [`auto_join::MAX_JOINS_PER_RUN`] rooms, stops when rate limited, and
+    /// skips rooms that failed before.
+    pub async fn auto_join(&self, sync: bool) -> Result<AutoJoinReport> {
+        let auto = self
+            .auto_join
+            .as_ref()
+            .ok_or_else(|| anyhow!(auto_join::NOT_CONFIGURED))?;
+        let client = self.connected_client().await?;
+        if sync {
+            let _ = self.sync().await;
+        }
+        let mut report = AutoJoinReport::default();
+
+        for room in client.invited_rooms() {
+            if report.done() {
+                return Ok(report);
+            }
+            if auto.has_failed(room.room_id()) {
+                continue;
+            }
+            let Ok(invite) = room.invite_details().await else {
+                continue;
+            };
+            // If we can't tell, treat it as a DM and leave it for a person.
+            let is_direct = room.is_direct().await.unwrap_or(true);
+            if !auto
+                .config
+                .accepts_invite(invite.inviter_id.as_str(), is_direct)
+            {
+                continue;
+            }
+            let result = room.join().await;
+            auto.record(&mut report, room.room_id(), result);
+        }
+
+        for space_id in &auto.config.spaces {
+            if report.done() {
+                break;
+            }
+            let chunks = match Self::space_hierarchy(&client, space_id).await {
+                Ok((chunks, _)) => chunks,
+                Err(e) => {
+                    let e = matrix_sdk::Error::from(e);
+                    auto.record(&mut report, space_id, Err(e));
+                    continue;
+                }
+            };
+            for chunk in chunks {
+                if report.done() {
+                    break;
+                }
+                let room_id = chunk.summary.room_id;
+                let joined = client
+                    .get_room(&room_id)
+                    .is_some_and(|r| r.state() == RoomState::Joined);
+                if joined || auto.has_failed(&room_id) {
+                    continue;
+                }
+                let result = client.join_room_by_id(&room_id).await.map(|_| ());
+                auto.record(&mut report, &room_id, result);
+            }
+        }
+
+        Ok(report)
     }
 }
 
