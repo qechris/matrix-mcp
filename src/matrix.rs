@@ -487,6 +487,12 @@ impl MatrixManager {
         Ok(())
     }
 
+    /// The connected client, if logged in. Used by the keyword watcher, which
+    /// waits for a login rather than failing.
+    pub async fn current_client(&self) -> Option<Client> {
+        self.client.read().await.clone()
+    }
+
     /// Return the connected client or a helpful error if not logged in.
     async fn connected_client(&self) -> Result<Client> {
         self.client.read().await.clone().ok_or_else(|| {

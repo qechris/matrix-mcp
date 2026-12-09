@@ -135,9 +135,10 @@ def mcp(tmp_path, homeserver):
     """
     servers = []
 
-    def _make(name="mcp", workdir=None):
+    def _make(name="mcp", workdir=None, env=None):
         d = pathlib.Path(workdir) if workdir else (tmp_path / name)
         d.mkdir(parents=True, exist_ok=True)
+        extra_env = env
         env = dict(os.environ)
         env.update(
             {
@@ -147,6 +148,8 @@ def mcp(tmp_path, homeserver):
                 "RUST_LOG": "matrix_mcp=warn,matrix_sdk=error",
             }
         )
+        if extra_env:
+            env.update(extra_env)
         server = MCPServer(BIN, env, name=name)
         server.initialize()
         servers.append(server)
@@ -164,9 +167,9 @@ def logged_in(mcp, register_user):
 
     The originating User is attached as `server.user` for room/token access.
     """
-    def _make(name="user"):
+    def _make(name="user", env=None):
         user = register_user(name)
-        server = mcp(name)
+        server = mcp(name, env=env)
         server.call_tool("login", {"username": user.username, "password": user.password})
         server.user = user
         return server
