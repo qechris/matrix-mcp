@@ -16,6 +16,7 @@
 
 mod matrix;
 mod server;
+mod watch;
 
 use std::sync::Arc;
 
@@ -33,6 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::matrix::MatrixManager;
 use crate::server::MatrixServer;
+use crate::watch::Watcher;
 
 const DEFAULT_HTTP_ADDRESS: &str = "127.0.0.1:8000";
 const DEFAULT_HTTP_PATH: &str = "/mcp";
@@ -63,9 +65,15 @@ async fn main() -> Result<()> {
 
     let manager = Arc::new(manager);
 
+    let watcher = watch::enabled_from_env().then(|| Arc::new(Watcher::from_env()));
+    if let Some(w) = &watcher {
+        w.clone().spawn(manager.clone());
+    }
+    let channel = watch::channel_enabled_from_env();
+
     match transport_kind() {
-        Transport::Stdio => serve_stdio(manager).await,
-        Transport::Http => serve_http(manager).await,
+        Transport::Stdio => serve_stdio(manager, watcher, channel).await,
+        Transport::Http => serve_http(manager, watcher, channel).await,
     }
 }
 
@@ -86,15 +94,28 @@ fn transport_kind() -> Transport {
 }
 
 /// Serve over stdio (default).
-async fn serve_stdio(manager: Arc<MatrixManager>) -> Result<()> {
+async fn serve_stdio(
+    manager: Arc<MatrixManager>,
+    watcher: Option<Arc<Watcher>>,
+    channel: bool,
+) -> Result<()> {
     tracing::info!("starting Matrix MCP server on stdio");
-    let service = MatrixServer::new(manager).serve(stdio()).await?;
+    let service = MatrixServer::new(manager, watcher, channel)
+        .serve(stdio())
+        .await?;
     service.waiting().await?;
     Ok(())
 }
 
 /// Serve over the SSE-based streamable-HTTP transport.
-async fn serve_http(manager: Arc<MatrixManager>) -> Result<()> {
+async fn serve_http(
+    manager: Arc<MatrixManager>,
+    watcher: Option<Arc<Watcher>>,
+    channel: bool,
+) -> Result<()> {
+    if channel {
+        tracing::warn!("Claude Code channels need the stdio transport; channel output is off");
+    }
     let address =
         std::env::var("MATRIX_MCP_ADDRESS").unwrap_or_else(|_| DEFAULT_HTTP_ADDRESS.to_string());
     let path = std::env::var("MATRIX_MCP_PATH").unwrap_or_else(|_| DEFAULT_HTTP_PATH.to_string());
@@ -102,7 +123,7 @@ async fn serve_http(manager: Arc<MatrixManager>) -> Result<()> {
     // One MatrixServer is created per session, all sharing the same underlying
     // Matrix client/state via the Arc.
     let service = StreamableHttpService::new(
-        move || Ok(MatrixServer::new(manager.clone())),
+        move || Ok(MatrixServer::new(manager.clone(), watcher.clone(), false)),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );

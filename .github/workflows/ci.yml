@@ -1,10 +1,9 @@
 # Continuous integration for matrix-mcp.
 #
 # Runs on every pull request and on pushes to the default branch. Formatting
-# and lint jobs are fast gates; the build job compiles and runs the test
-# harness in the release profile (which currently has no unit tests but guards
-# future ones); the e2e job is the slow, comprehensive gate that stands up a
-# real Synapse homeserver and exercises end-to-end encryption.
+# and lint jobs are fast gates; the build job compiles and runs the unit
+# tests in the release profile; the e2e job is the slow, comprehensive gate
+# that stands up a real Synapse homeserver and exercises end-to-end encryption.
 name: CI
 
 'on':
@@ -76,10 +75,9 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       # cargo test builds the binary and dependency tree (in the release
-      # profile) and then runs the tests in one pass. No unit tests exist yet,
-      # so this reports 0 tests run; it is kept so any future tests are
-      # exercised automatically. Compiling only once (rather than a separate
-      # build + test) avoids recompiling the heavy dependency tree twice.
+      # profile) and then runs the unit tests in one pass. Compiling only once
+      # (rather than a separate build + test) avoids recompiling the heavy
+      # dependency tree twice.
       - name: Build & test (release)
         run: cargo test --release --locked
 

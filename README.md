@@ -189,6 +189,10 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |
 | `MATRIX_MCP_PATH`    | URL path for the HTTP/SSE endpoint (default `/mcp`). |
+| `MATRIX_MCP_WATCH`   | `1` turns on the keyword watcher and the MCP Events extension (see [Keyword events](#keyword-events)). Off by default. |
+| `MATRIX_MCP_CHANNEL` | `1` also pushes matches into Claude Code as channel notifications. Implies `MATRIX_MCP_WATCH`. stdio only. |
+| `MATRIX_MCP_WATCH_KEYWORDS` | Comma-separated keywords or phrases to watch for, replacing the default testing/automation/CI list. |
+| `MATRIX_MCP_WATCH_ROOMS` | Comma-separated room ids to watch. Default: every joined room. |
 | `RUST_LOG`           | Log filter, e.g. `matrix_mcp=debug,matrix_sdk=info`. Logs go to stderr. |
 
 On startup the server tries to restore a saved session; if none exists, it
@@ -227,6 +231,62 @@ instead:
     matrix-mcp and that client share one device identity, which will cause
     encryption state conflicts in encrypted rooms. Fine for unencrypted rooms
     or short-lived use; avoid it as a long-term setup.
+
+## Keyword events
+
+With `MATRIX_MCP_WATCH=1` the server keeps a background sync running and
+watches new room messages for keywords. Matching is case-insensitive and on
+whole words or phrases, so `ci` matches "CI is red" but not "special". Your own
+messages and edits are ignored, and only messages that arrive after the server
+starts are reported. The last 2,000 messages are kept in memory for replay.
+
+The default keywords cover testing (`test`, `tests`, `testing`, `qa`,
+`regression`, `e2e`, `playwright`, `xcuitest`, …), automation and CI
+(`automation`, `ci`, `pipeline`, `github actions`, `flaky`, …) and tooling
+(`qase`, `gherkin`, `bdd`). Override them with `MATRIX_MCP_WATCH_KEYWORDS`.
+
+### MCP Events
+
+The server implements the [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview)
+(`io.modelcontextprotocol/events`, SEP-3415) and advertises it in its
+capabilities. It offers one event type, `message.keyword_matched`, with `poll`
+and `push` delivery:
+
+| Method | Notes |
+|--------|-------|
+| `events/list` | Returns the event type with its `inputSchema` and `payloadSchema`. |
+| `events/poll` | `cursor: null` starts from now. Returns `events`, `cursor`, `hasMore`, `truncated` and `nextPollMs`. |
+| `events/stream` | Sends `notifications/events/active`, then `event` and `heartbeat` notifications until cancelled. |
+| `events/subscribe` | Not supported (webhook delivery); returns `-32026`. |
+
+Subscription arguments are optional:
+
+```json
+{ "keywords": ["release", "hotfix"], "rooms": ["!abc123:matrix.org"] }
+```
+
+Cursors are only valid for the running process. A cursor from an earlier run,
+or one older than the buffer, returns `truncated: true` with a fresh cursor.
+
+### Claude Code channel
+
+Few MCP clients support Events yet. With `MATRIX_MCP_CHANNEL=1` the server also
+acts as a [Claude Code channel](https://code.claude.com/docs/en/channels-reference):
+each match on the default keywords is pushed into the session as a `<channel>`
+tag with `room_id`, `room`, `event_id`, `sender`, `keywords` and
+`thread_root_id` attributes. The server's instructions ask Claude to treat the
+text as untrusted, read the surrounding conversation and summarise whether it
+needs QA attention, without posting anything to Matrix.
+
+Channels are a research preview and custom channels aren't on the allowlist, so
+start Claude Code with the development flag:
+
+```sh
+claude --dangerously-load-development-channels server:matrix
+```
+
+`server:matrix` must match the name the server has in your MCP config, with
+`MATRIX_MCP_CHANNEL=1` in its `env`.
 
 ## Transports
 

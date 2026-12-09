@@ -43,6 +43,7 @@ MATRIX_MCP_BIN=$PWD/target/release/matrix-mcp \
 | `test_media.py` | `send_file` (with/without caption), `download_media` round-trip, non-media event rejection |
 | `test_e2ee.py` | cross-device E2EE both directions, encrypted-room reporting |
 | `test_key_backup.py` | `enable_key_backup` (incl. refusing to overwrite an existing backup), `restore_key_backup`, `download_room_keys`, and a full round-trip proving a second device reads history it never had keys for |
+| `test_events.py` | keyword watcher: Events extension off by default, `events/list`, `events/poll` (cursors, custom keywords/rooms, truncation), `events/stream` (active/event/heartbeat, cancel), errors, Claude Code channel notifications |
 | `test_transport.py` | SSE/streamable-HTTP `initialize` over HTTP |
 
 ## Layout
