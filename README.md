@@ -121,9 +121,18 @@ verification — no recovery key needed:
    - **They don't match:** run `cancel_device_verification` and investigate;
      don't confirm.
 
-This requires the account to already have a cross-signing identity (set one
-up in another client first if it doesn't) and only verifies this device
+This requires the account to already have a cross-signing identity and only
+verifies this device
 against *your own* other sessions — see [Limitations](#limitations).
+
+For an account with no identity (typically a bot account used only through
+this server), run `bootstrap_cross_signing` with the account password, and the
+recovery key to save the new keys to secret storage. With
+`MATRIX_AUTO_CROSS_SIGNING=1`, login does this automatically. The tool never
+replaces an existing identity. The new master signing key is kept in the local
+store (`MATRIX_STORE_PATH`), so protect that directory like a password. Without an identity, other clients
+show every message from this device as "encrypted by a device not verified by
+its owner".
 
 If you'd rather not do the interactive dance (e.g. a headless deployment),
 `restore_key_backup` with a recovery key achieves the "read old history" half
@@ -142,6 +151,7 @@ without needing another session online — see
 | `sync`          | Run a single sync to refresh the local room list and state, and flush pending key-backup uploads. |
 | `enable_key_backup` | Set up a server-side key backup and return a new recovery key (for accounts that don't have one). |
 | `restore_key_backup` | Unlock the key backup with a recovery key, making messages sent before this device existed readable. |
+| `bootstrap_cross_signing` | Create a cross-signing identity for an account that has none and sign this device, so other clients stop flagging its messages. |
 | `download_room_keys` | Force-fetch a room's historical keys from the key backup. |
 | `start_device_verification` | Start interactive (emoji/SAS) verification of this device against your other, already-verified session. Returns emoji to compare, once ready. |
 | `continue_device_verification` | Continue an in-progress device verification, fetching the emoji once the other session has accepted. |
@@ -185,6 +195,7 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_DEVICE_NAME` | Device display name (default `matrix-mcp`), used only for password login. |
 | `MATRIX_SESSION_FILE`| Path to persist the session (default: `$XDG_STATE_HOME/matrix-mcp/session.json`, falling back to `~/.local/state/matrix-mcp/session.json`). |
 | `MATRIX_STORE_PATH`  | Directory for the SQLite crypto/state store, where E2EE keys and room state persist (default: a `store` directory next to the session file). |
+| `MATRIX_AUTO_CROSS_SIGNING` | `1` makes login create a cross-signing identity for accounts that have none. Off by default; meant for dedicated bot accounts. |
 | `MATRIX_VERIFICATION_TIMEOUT` | Seconds each interactive device-verification poll (`start_device_verification`/`continue_device_verification`) waits for the other session before returning `pending` (default `35`). |
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |

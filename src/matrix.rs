@@ -15,7 +15,7 @@ use matrix_sdk::{
     encryption::{
         backups::BackupState,
         verification::{SasState, SasVerification, VerificationRequest, VerificationRequestState},
-        CryptoStoreError, OlmError,
+        CryptoStoreError, EncryptionSettings, OlmError,
     },
     media::{MediaFormat, MediaRequestParameters},
     room::{
@@ -29,6 +29,7 @@ use matrix_sdk::{
                 profile::{AvatarUrl, DisplayName},
                 receipt::create_receipt::v3::ReceiptType,
                 room::{create_room, Visibility},
+                uiaa,
             },
             error::ErrorKind,
             Direction,
@@ -128,6 +129,9 @@ pub struct MatrixManager {
     pending_verification: RwLock<Option<VerificationRequest>>,
     /// The SAS awaiting emoji confirmation, once the request reaches it.
     pending_sas: RwLock<Option<SasVerification>>,
+    /// Serialises `bootstrap_cross_signing`, so two calls can't each create an
+    /// identity and overwrite one another.
+    cross_signing_lock: tokio::sync::Mutex<()>,
 }
 
 impl MatrixManager {
@@ -182,6 +186,7 @@ impl MatrixManager {
             client_generation: std::sync::atomic::AtomicU64::new(0),
             pending_verification: RwLock::new(None),
             pending_sas: RwLock::new(None),
+            cross_signing_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -193,6 +198,16 @@ impl MatrixManager {
         Client::builder()
             .homeserver_url(homeserver)
             .sqlite_store(&self.store_path, None)
+            // Without a cross-signing identity, other clients can't tie this
+            // device to its owner and flag every message it sends ("encrypted
+            // by a device not verified by its owner"). With this set, a
+            // password login creates the identity using the login password
+            // for the server's auth challenge; it is a no-op when the account
+            // already has one.
+            .with_encryption_settings(EncryptionSettings {
+                auto_enable_cross_signing: auto_cross_signing(),
+                ..Default::default()
+            })
             .build()
             .await
             .with_context(|| format!("failed to build client for homeserver {homeserver}"))
@@ -738,6 +753,109 @@ impl MatrixManager {
             // `recover` succeeds even when it finds no usable backup version, so
             // say plainly whether historical keys can actually be fetched now.
             "key_backup_usable": backup_state == BackupState::Enabled,
+        }))
+    }
+
+    /// Create a cross-signing identity for an account that has none and sign
+    /// this device with it. This repairs sessions that logged in before
+    /// cross-signing was enabled automatically, or via a token, where no
+    /// password was available for the server's auth challenge. When a
+    /// recovery key is given, the new private keys are also stored in secret
+    /// storage so recovery is complete and future devices can import them.
+    pub async fn bootstrap_cross_signing(
+        &self,
+        password: Option<&str>,
+        recovery_key: Option<&str>,
+    ) -> Result<Value> {
+        let _guard = self.cross_signing_lock.lock().await;
+        let client = self.connected_client().await?;
+        let encryption = client.encryption();
+        let user_id = client
+            .user_id()
+            .ok_or_else(|| anyhow!("not logged in"))?
+            .to_owned();
+
+        // The SDK may already be bootstrapping in the background after login
+        // (auto_enable_cross_signing); let it finish so we don't race it.
+        encryption.wait_for_e2ee_initialization_tasks().await;
+
+        // Only ever create an identity when the account has none: replacing an
+        // existing one would invalidate every verification other users made.
+        // `_if_needed` checks the server's view first; it is used for the
+        // retry too, so a password never forces a new identity.
+        // Ask the server, not the local cache: a stale or missing cache must
+        // not make us think we created an identity that already existed.
+        let had_identity = encryption
+            .request_user_identity(&user_id)
+            .await
+            .context("failed to look up this account's cross-signing identity")?
+            .is_some();
+        if let Err(e) = encryption.bootstrap_cross_signing_if_needed(None).await {
+            let response = e
+                .as_uiaa_response()
+                .ok_or_else(|| anyhow!("failed to set up cross-signing: {e}"))?;
+            if !response
+                .flows
+                .iter()
+                .any(|f| f.stages.iter().any(|s| s.as_str() == "m.login.password"))
+            {
+                return Err(anyhow!(
+                    "the homeserver doesn't accept a password to approve new cross-signing \
+                     keys (it may use single sign-on); set up cross-signing in another client"
+                ));
+            }
+            let password = password.ok_or_else(|| {
+                anyhow!(
+                    "the homeserver requires the account password to upload cross-signing \
+                     keys - call again with `password`"
+                )
+            })?;
+            let mut auth = uiaa::Password::new(
+                uiaa::UserIdentifier::Matrix(uiaa::MatrixUserIdentifier::new(user_id.to_string())),
+                password.to_owned(),
+            );
+            auth.session = response.session.clone();
+            encryption
+                .bootstrap_cross_signing_if_needed(Some(uiaa::AuthData::Password(auth)))
+                .await
+                .context("failed to upload cross-signing keys - check the password")?;
+        }
+        let created = !had_identity
+            && encryption
+                .request_user_identity(&user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+
+        // Only store keys this call created. Writing this device's copy over
+        // secret storage for an identity made elsewhere could replace good
+        // keys with stale ones and break cross-signing on other devices.
+        let mut stored_in_secret_storage = false;
+        if let Some(recovery_key) = recovery_key {
+            if created {
+                encryption
+                    .secret_storage()
+                    .open_secret_store(recovery_key)
+                    .await
+                    .context("failed to open secret storage - check the recovery key")?
+                    .export_secrets()
+                    .await
+                    .context("failed to store the cross-signing keys in secret storage")?;
+                stored_in_secret_storage = true;
+            }
+        }
+        let _ = client.sync_once(refresh_sync_settings()).await;
+
+        Ok(json!({
+            "identity_created": created,
+            "stored_in_secret_storage": stored_in_secret_storage,
+            "cross_signing_complete": encryption
+                .cross_signing_status()
+                .await
+                .is_some_and(|status| status.is_complete()),
+            "device_verified": Self::own_device_cross_signed(&client).await,
+            "recovery_state": format!("{:?}", encryption.recovery().state()),
         }))
     }
 
@@ -1848,6 +1966,21 @@ impl MatrixManager {
             .context("failed to join room")?;
         Ok(joined.room_id().to_string())
     }
+}
+
+/// `MATRIX_AUTO_CROSS_SIGNING=1` makes login create a cross-signing identity
+/// for accounts that have none. Off by default: the new master key is kept in
+/// the local store, and most accounts already have an identity from another
+/// client. Use it for dedicated bot accounts.
+fn auto_cross_signing() -> bool {
+    matches!(
+        std::env::var("MATRIX_AUTO_CROSS_SIGNING")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Whether `e` means the crypto store holds a different device's account than
