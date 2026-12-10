@@ -120,6 +120,9 @@ pub struct MatrixManager {
     store_path: PathBuf,
     verification_timeout: std::time::Duration,
     client: RwLock<Option<Client>>,
+    /// Bumped every time `client` is replaced, so the keyword watcher can tell
+    /// a fresh login (even as the same user and device) from the old client.
+    client_generation: std::sync::atomic::AtomicU64,
     /// The in-flight verification request, set by `start_device_verification`
     /// and advanced by `continue_device_verification` until emoji are ready.
     pending_verification: RwLock<Option<VerificationRequest>>,
@@ -176,6 +179,7 @@ impl MatrixManager {
             store_path,
             verification_timeout,
             client: RwLock::new(None),
+            client_generation: std::sync::atomic::AtomicU64::new(0),
             pending_verification: RwLock::new(None),
             pending_sas: RwLock::new(None),
         })
@@ -385,6 +389,8 @@ impl MatrixManager {
             homeserver: client.homeserver().to_string(),
         };
         *self.client.write().await = Some(client);
+        self.client_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(info)
     }
 
@@ -441,6 +447,8 @@ impl MatrixManager {
 
         let _ = client.sync_once(refresh_sync_settings()).await;
         *self.client.write().await = Some(client);
+        self.client_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(true)
     }
 
@@ -487,10 +495,14 @@ impl MatrixManager {
         Ok(())
     }
 
-    /// The connected client, if logged in. Used by the keyword watcher, which
-    /// waits for a login rather than failing.
-    pub async fn current_client(&self) -> Option<Client> {
-        self.client.read().await.clone()
+    /// The connected client and its generation, if logged in. Used by the
+    /// keyword watcher, which waits for a login rather than failing.
+    pub async fn current_client(&self) -> Option<(Client, u64)> {
+        let guard = self.client.read().await;
+        let generation = self
+            .client_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        guard.clone().map(|c| (c, generation))
     }
 
     /// Return the connected client or a helpful error if not logged in.
@@ -539,6 +551,8 @@ impl MatrixManager {
             tracing::warn!("access token was already revoked; clearing the local session");
         }
         *self.client.write().await = None;
+        self.client_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // An in-progress verification belongs to the device being logged out.
         *self.pending_verification.write().await = None;
         *self.pending_sas.write().await = None;
