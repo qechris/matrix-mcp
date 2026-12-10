@@ -125,11 +125,12 @@ This requires the account to already have a cross-signing identity and only
 verifies this device
 against *your own* other sessions — see [Limitations](#limitations).
 
-A password `login` creates that identity automatically when the account has
-none, so a bot account used only through this server is cross-signed from the
-start. Sessions created with `login_with_token`, or before this was added, can
-run `bootstrap_cross_signing` (with the account password, and the recovery key
-to save the new keys to secret storage). Without an identity, other clients
+For an account with no identity (typically a bot account used only through
+this server), run `bootstrap_cross_signing` with the account password, and the
+recovery key to save the new keys to secret storage. With
+`MATRIX_AUTO_CROSS_SIGNING=1`, login does this automatically. The tool never
+replaces an existing identity. The new master signing key is kept in the local
+store (`MATRIX_STORE_PATH`), so protect that directory like a password. Without an identity, other clients
 show every message from this device as "encrypted by a device not verified by
 its owner".
 
@@ -194,6 +195,7 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_DEVICE_NAME` | Device display name (default `matrix-mcp`), used only for password login. |
 | `MATRIX_SESSION_FILE`| Path to persist the session (default: `$XDG_STATE_HOME/matrix-mcp/session.json`, falling back to `~/.local/state/matrix-mcp/session.json`). |
 | `MATRIX_STORE_PATH`  | Directory for the SQLite crypto/state store, where E2EE keys and room state persist (default: a `store` directory next to the session file). |
+| `MATRIX_AUTO_CROSS_SIGNING` | `1` makes login create a cross-signing identity for accounts that have none. Off by default; meant for dedicated bot accounts. |
 | `MATRIX_VERIFICATION_TIMEOUT` | Seconds each interactive device-verification poll (`start_device_verification`/`continue_device_verification`) waits for the other session before returning `pending` (default `35`). |
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |

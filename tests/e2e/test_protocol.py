@@ -25,6 +25,7 @@ EXPECTED_TOOLS = {
     "leave_room",
     "kick_room_member",
     "ban_room_member",
+    "bootstrap_cross_signing",
     "unban_room_member",
     "update_room",
     "create_dm",

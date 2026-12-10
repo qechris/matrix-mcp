@@ -201,7 +201,7 @@ impl MatrixManager {
             // for the server's auth challenge; it is a no-op when the account
             // already has one.
             .with_encryption_settings(EncryptionSettings {
-                auto_enable_cross_signing: true,
+                auto_enable_cross_signing: auto_cross_signing(),
                 ..Default::default()
             })
             .build()
@@ -1952,6 +1952,21 @@ impl MatrixManager {
             .context("failed to join room")?;
         Ok(joined.room_id().to_string())
     }
+}
+
+/// `MATRIX_AUTO_CROSS_SIGNING=1` makes login create a cross-signing identity
+/// for accounts that have none. Off by default: the new master key is kept in
+/// the local store, and most accounts already have an identity from another
+/// client. Use it for dedicated bot accounts.
+fn auto_cross_signing() -> bool {
+    matches!(
+        std::env::var("MATRIX_AUTO_CROSS_SIGNING")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Whether `e` means the crypto store holds a different device's account than
