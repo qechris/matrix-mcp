@@ -16,8 +16,8 @@ updates:
       prefix: "cargo"
       prefix-development: "cargo-dev"
       include: "scope"
-    # matrix-sdk is pinned to "=0.16.1" in Cargo.toml. The exact requirement
-    # already prevents Dependabot from proposing 0.16.x or 0.17 version bumps,
+    # matrix-sdk is pinned to "=0.19.1" in Cargo.toml. The exact requirement
+    # already prevents Dependabot from proposing 0.19.x or 0.20 version bumps,
     # because matrix-sdk minor releases routinely break the public API and the
     # bundled-sqlite / vodozemac stack. The explicit ignore below makes that
     # intent visible so reviewers do not expect the group to keep it current.
