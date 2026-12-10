@@ -9,7 +9,7 @@ use rmcp::{
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
     model::{
         CallToolResult, ContentBlock, CustomNotification, CustomRequest, CustomResult, ErrorCode,
-        JsonObject, ServerCapabilities, ServerInfo, ServerNotification,
+        JsonObject, ServerCapabilities, ServerConfig, ServerNotification,
     },
     schemars,
     service::{NotificationContext, Peer, RequestContext},
@@ -1204,7 +1204,7 @@ impl MatrixServer {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for MatrixServer {
-    fn get_info(&self) -> ServerInfo {
+    fn get_info(&self) -> ServerConfig {
         let mut capabilities = ServerCapabilities::builder().enable_tools().build();
         if self.watcher.is_some() {
             let mut extensions = std::collections::BTreeMap::new();
@@ -1218,7 +1218,7 @@ impl ServerHandler for MatrixServer {
             capabilities.experimental = Some(experimental);
             instructions.push_str(CHANNEL_INSTRUCTIONS);
         }
-        let mut info = ServerInfo::new(capabilities).with_instructions(instructions);
+        let mut info = ServerConfig::new(capabilities).with_instructions(instructions);
         info.server_info.name = env!("CARGO_PKG_NAME").to_string();
         info.server_info.version = env!("CARGO_PKG_VERSION").to_string();
         info.server_info.title = Some("Matrix MCP".to_string());

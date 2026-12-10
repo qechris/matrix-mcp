@@ -1,7 +1,7 @@
-# Supply-chain security audit: scans the committed Cargo.lock against the
-# RustSec advisory database. This runs as its own workflow (not part of the
-# required CI gates) so a newly-published advisory surfaces a red check and a
-# weekly heads-up without blocking unrelated PRs from merging.
+# Scheduled supply-chain audit: scans the committed Cargo.lock against the
+# RustSec advisory database weekly, so advisories published against unchanged
+# dependencies still surface. The per-PR gate is the `cargo audit` job in
+# ci.yml; ignores (each with a reason) live in .cargo/audit.toml.
 name: Security audit
 
 'on':

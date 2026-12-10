@@ -1,0 +1,10 @@
+# cargo-audit configuration. Every ignore needs a reason and a way out.
+[advisories]
+ignore = [
+    # libsqlite3-sys < 0.39 bundles a SQLite with CVE-2026-119375. It comes in
+    # through matrix-sdk-sqlite -> rusqlite, and the fixed version needs
+    # matrix-sdk 0.20 (we pin =0.19.1). The SQLite store is a local file this
+    # server creates and only it writes, so the attacker-controlled input the
+    # CVE needs isn't reachable. Remove when moving to matrix-sdk 0.20.
+    "RUSTSEC-2026-0459",
+]
