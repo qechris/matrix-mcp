@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import threading
+import time
 import queue
 
 
@@ -30,6 +31,9 @@ class MCPServer:
         )
         self._id = 0
         self._q = queue.Queue()
+        # Server-initiated messages (notifications) land here, kept apart from
+        # responses so `request()` never swallows them.
+        self._notes = queue.Queue()
         threading.Thread(target=self._reader, daemon=True).start()
         threading.Thread(target=self._stderr, daemon=True).start()
 
@@ -39,9 +43,13 @@ class MCPServer:
             if not line:
                 continue
             try:
-                self._q.put(json.loads(line))
+                msg = json.loads(line)
             except json.JSONDecodeError:
-                pass
+                continue
+            if "method" in msg:
+                self._notes.put(msg)
+            else:
+                self._q.put(msg)
 
     def _stderr(self):
         for line in self.proc.stderr:
@@ -51,17 +59,41 @@ class MCPServer:
         self.proc.stdin.write(json.dumps(obj) + "\n")
         self.proc.stdin.flush()
 
-    def request(self, method, params=None, timeout=60):
+    def start_request(self, method, params=None):
+        """Send a request without waiting for its response; returns its id."""
         self._id += 1
         rid = self._id
         msg = {"jsonrpc": "2.0", "id": rid, "method": method}
         if params is not None:
             msg["params"] = params
         self._send(msg)
+        return rid
+
+    def wait_response(self, rid, timeout=60):
         while True:
             resp = self._q.get(timeout=timeout)
             if resp.get("id") == rid:
                 return resp
+
+    def request(self, method, params=None, timeout=60):
+        return self.wait_response(self.start_request(method, params), timeout=timeout)
+
+    def notify(self, method, params=None):
+        msg = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            msg["params"] = params
+        self._send(msg)
+
+    def wait_notification(self, predicate, timeout=60):
+        """Return the first notification matching `predicate`, discarding others."""
+        deadline = time.monotonic() + timeout
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("no matching notification")
+            msg = self._notes.get(timeout=remaining)
+            if predicate(msg):
+                return msg
 
     def initialize(self):
         resp = self.request(
