@@ -201,7 +201,8 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |
 | `MATRIX_MCP_PATH`    | URL path for the HTTP/SSE endpoint (default `/mcp`). |
 | `MATRIX_MCP_WATCH`   | `1` turns on the keyword watcher and the MCP Events extension (see [Keyword events](#keyword-events)). Off by default. |
-| `MATRIX_MCP_CHANNEL` | `1` also pushes matches into Claude Code as channel notifications. Implies `MATRIX_MCP_WATCH`. stdio only. |
+| `MATRIX_MCP_CHANNEL` | `1` also pushes matches into Claude Code as channel notifications. Implies `MATRIX_MCP_WATCH`. stdio only. Needs `MATRIX_MCP_CHANNEL_SENDERS`. |
+| `MATRIX_MCP_CHANNEL_SENDERS` | Required for the channel: comma-separated Matrix user ids (`@alice:example.org`) or whole homeservers (`@*:example.org`) whose messages may reach Claude. Without it the channel stays off. |
 | `MATRIX_MCP_WATCH_KEYWORDS` | Comma-separated keywords or phrases to watch for, replacing the default testing/automation/CI list. |
 | `MATRIX_MCP_WATCH_ROOMS` | Comma-separated room ids to watch. Default: every joined room. |
 | `RUST_LOG`           | Log filter, e.g. `matrix_mcp=debug,matrix_sdk=info`. Logs go to stderr. |
@@ -289,6 +290,16 @@ tag with `room_id`, `room`, `event_id`, `sender`, `keywords` and
 text as untrusted, read the surrounding conversation and summarise whether it
 needs QA attention, without posting anything to Matrix.
 
+Because anything forwarded lands in a Claude Code session that can run
+commands on your machine, the channel is gated:
+
+- Only senders in `MATRIX_MCP_CHANNEL_SENDERS` are forwarded; the check is on
+  the sender, not the room, and runs before keyword matching.
+- At most one alert per room every 30 seconds and 20 a minute overall; later
+  matches are counted in a `held_back` attribute on the next alert.
+- Bodies are cut to 1,000 characters, and `<` and `>` are replaced so message
+  text can't pose as a `<channel>` tag.
+
 Channels are a research preview and custom channels aren't on the allowlist, so
 start Claude Code with the development flag:
 
@@ -297,7 +308,9 @@ claude --dangerously-load-development-channels server:matrix
 ```
 
 `server:matrix` must match the name the server has in your MCP config, with
-`MATRIX_MCP_CHANNEL=1` in its `env`.
+`MATRIX_MCP_CHANNEL=1` and `MATRIX_MCP_CHANNEL_SENDERS` in its `env`. The flag
+only works in an interactive session (not with `-p`), and Team and Enterprise
+organisations must allow channels (`channelsEnabled`).
 
 ## Transports
 
