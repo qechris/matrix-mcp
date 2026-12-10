@@ -126,6 +126,9 @@ pub struct MatrixManager {
     pending_verification: RwLock<Option<VerificationRequest>>,
     /// The SAS awaiting emoji confirmation, once the request reaches it.
     pending_sas: RwLock<Option<SasVerification>>,
+    /// Serialises `bootstrap_cross_signing`, so two calls can't each create an
+    /// identity and overwrite one another.
+    cross_signing_lock: tokio::sync::Mutex<()>,
 }
 
 impl MatrixManager {
@@ -179,6 +182,7 @@ impl MatrixManager {
             client: RwLock::new(None),
             pending_verification: RwLock::new(None),
             pending_sas: RwLock::new(None),
+            cross_signing_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -743,6 +747,7 @@ impl MatrixManager {
         password: Option<&str>,
         recovery_key: Option<&str>,
     ) -> Result<Value> {
+        let _guard = self.cross_signing_lock.lock().await;
         let client = self.connected_client().await?;
         let encryption = client.encryption();
         let user_id = client
@@ -750,12 +755,35 @@ impl MatrixManager {
             .ok_or_else(|| anyhow!("not logged in"))?
             .to_owned();
 
+        // The SDK may already be bootstrapping in the background after login
+        // (auto_enable_cross_signing); let it finish so we don't race it.
+        encryption.wait_for_e2ee_initialization_tasks().await;
+
         // Only ever create an identity when the account has none: replacing an
         // existing one would invalidate every verification other users made.
+        // `_if_needed` checks the server's view first; it is used for the
+        // retry too, so a password never forces a new identity.
+        // Ask the server, not the local cache: a stale or missing cache must
+        // not make us think we created an identity that already existed.
+        let had_identity = encryption
+            .request_user_identity(&user_id)
+            .await
+            .context("failed to look up this account's cross-signing identity")?
+            .is_some();
         if let Err(e) = encryption.bootstrap_cross_signing_if_needed(None).await {
             let response = e
                 .as_uiaa_response()
                 .ok_or_else(|| anyhow!("failed to set up cross-signing: {e}"))?;
+            if !response
+                .flows
+                .iter()
+                .any(|f| f.stages.iter().any(|s| s.as_str() == "m.login.password"))
+            {
+                return Err(anyhow!(
+                    "the homeserver doesn't accept a password to approve new cross-signing \
+                     keys (it may use single sign-on); set up cross-signing in another client"
+                ));
+            }
             let password = password.ok_or_else(|| {
                 anyhow!(
                     "the homeserver requires the account password to upload cross-signing \
@@ -768,24 +796,40 @@ impl MatrixManager {
             );
             auth.session = response.session.clone();
             encryption
-                .bootstrap_cross_signing(Some(uiaa::AuthData::Password(auth)))
+                .bootstrap_cross_signing_if_needed(Some(uiaa::AuthData::Password(auth)))
                 .await
                 .context("failed to upload cross-signing keys - check the password")?;
         }
+        let created = !had_identity
+            && encryption
+                .request_user_identity(&user_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some();
 
+        // Only store keys this call created. Writing this device's copy over
+        // secret storage for an identity made elsewhere could replace good
+        // keys with stale ones and break cross-signing on other devices.
+        let mut stored_in_secret_storage = false;
         if let Some(recovery_key) = recovery_key {
-            encryption
-                .secret_storage()
-                .open_secret_store(recovery_key)
-                .await
-                .context("failed to open secret storage - check the recovery key")?
-                .export_secrets()
-                .await
-                .context("failed to store the cross-signing keys in secret storage")?;
+            if created {
+                encryption
+                    .secret_storage()
+                    .open_secret_store(recovery_key)
+                    .await
+                    .context("failed to open secret storage - check the recovery key")?
+                    .export_secrets()
+                    .await
+                    .context("failed to store the cross-signing keys in secret storage")?;
+                stored_in_secret_storage = true;
+            }
         }
         let _ = client.sync_once(refresh_sync_settings()).await;
 
         Ok(json!({
+            "identity_created": created,
+            "stored_in_secret_storage": stored_in_secret_storage,
             "cross_signing_complete": encryption
                 .cross_signing_status()
                 .await

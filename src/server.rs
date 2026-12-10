@@ -88,8 +88,9 @@ pub struct BootstrapCrossSigningArgs {
     )]
     pub password: Option<String>,
     #[schemars(
-        description = "The account's recovery key. When given, the new cross-signing keys are \
-        also saved to secret storage so other devices can import them."
+        description = "The account's recovery key. When this call creates the identity, the new \
+        cross-signing keys are also saved to secret storage so other devices can import them. \
+        Ignored when the account already had an identity."
     )]
     pub recovery_key: Option<String>,
 }
@@ -482,7 +483,8 @@ impl MatrixServer {
         with it. Without it, other clients warn that messages were \"encrypted by a device not \
         verified by its owner\". Password logins do this automatically; use this for sessions \
         created by token or before that was added. Does nothing to an account that already \
-        has a cross-signing identity. Check `whoami` (`device_verified`) first.",
+        has a cross-signing identity (and then never touches secret storage). Check `whoami` \
+        (`device_verified`) first. Ask the user before passing their password or recovery key.",
         annotations(
             read_only_hint = false,
             destructive_hint = false,
