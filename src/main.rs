@@ -34,7 +34,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::matrix::MatrixManager;
 use crate::server::MatrixServer;
-use crate::watch::Watcher;
+use crate::watch::{ChannelGate, Watcher};
 
 const DEFAULT_HTTP_ADDRESS: &str = "127.0.0.1:8000";
 const DEFAULT_HTTP_PATH: &str = "/mcp";
@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
     if let Some(w) = &watcher {
         w.clone().spawn(manager.clone());
     }
-    let channel = watch::channel_enabled_from_env();
+    let channel = ChannelGate::from_env().map(Arc::new);
 
     match transport_kind() {
         Transport::Stdio => serve_stdio(manager, watcher, channel).await,
@@ -97,7 +97,7 @@ fn transport_kind() -> Transport {
 async fn serve_stdio(
     manager: Arc<MatrixManager>,
     watcher: Option<Arc<Watcher>>,
-    channel: bool,
+    channel: Option<Arc<ChannelGate>>,
 ) -> Result<()> {
     tracing::info!("starting Matrix MCP server on stdio");
     let service = MatrixServer::new(manager, watcher, channel)
@@ -111,9 +111,9 @@ async fn serve_stdio(
 async fn serve_http(
     manager: Arc<MatrixManager>,
     watcher: Option<Arc<Watcher>>,
-    channel: bool,
+    channel: Option<Arc<ChannelGate>>,
 ) -> Result<()> {
-    if channel {
+    if channel.is_some() {
         tracing::warn!("Claude Code channels need the stdio transport; channel output is off");
     }
     let address =
@@ -123,7 +123,7 @@ async fn serve_http(
     // One MatrixServer is created per session, all sharing the same underlying
     // Matrix client/state via the Arc.
     let service = StreamableHttpService::new(
-        move || Ok(MatrixServer::new(manager.clone(), watcher.clone(), false)),
+        move || Ok(MatrixServer::new(manager.clone(), watcher.clone(), None)),
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
