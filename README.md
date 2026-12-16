@@ -195,6 +195,8 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_DEVICE_NAME` | Device display name (default `matrix-mcp`), used only for password login. |
 | `MATRIX_SESSION_FILE`| Path to persist the session (default: `$XDG_STATE_HOME/matrix-mcp/session.json`, falling back to `~/.local/state/matrix-mcp/session.json`). |
 | `MATRIX_STORE_PATH`  | Directory for the SQLite crypto/state store, where E2EE keys and room state persist (default: a `store` directory next to the session file). |
+| `MATRIX_STORE_PASSPHRASE` | Encrypts the store at rest with this passphrase. Without it the keys are stored unencrypted. See [Encryption at rest](#encryption-at-rest). |
+| `MATRIX_STORE_PASSPHRASE_FILE` | Reads the store passphrase from this file instead, e.g. a Docker or systemd secret. A trailing newline is ignored. Set only one of the two. |
 | `MATRIX_AUTO_CROSS_SIGNING` | `1` makes login create a cross-signing identity for accounts that have none. Off by default; meant for dedicated bot accounts. |
 | `MATRIX_VERIFICATION_TIMEOUT` | Seconds each interactive device-verification poll (`start_device_verification`/`continue_device_verification`) waits for the other session before returning `pending` (default `35`). |
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
@@ -350,7 +352,8 @@ decrypts incoming ones automatically, using a persistent SQLite crypto store
 A few practical notes:
 
 - The store directory holds your encryption keys — treat it like a credential
-  and keep it private.
+  and keep it private. Set `MATRIX_STORE_PASSPHRASE` to encrypt it (see
+  [Encryption at rest](#encryption-at-rest)).
 - The store belongs to one device. `logout` deletes it along with the session
   file, and a fresh login replaces whatever an earlier device left behind, so
   a reinstall never trips over stale state. Logging in while already logged in
@@ -363,6 +366,36 @@ A few practical notes:
   see [Verifying this device](#verifying-this-device-to-unlock-encrypted-history)
   below. Until this device is verified, other users' clients may flag it as
   unverified, and it can't be gossiped historical room keys.
+
+### Encryption at rest
+
+Two files on disk hold everything needed to act as this device:
+
+- **The session file** (`MATRIX_SESSION_FILE`) holds the access token. It is
+  written owner-only (`0600`), and a file left readable by an earlier version
+  is tightened on start.
+- **The store** (`MATRIX_STORE_PATH`) holds the device's identity, the room
+  keys, and any cross-signing and key-backup secrets. The directory is kept
+  owner-only (`0700`), and is unencrypted unless you set a passphrase.
+
+`MATRIX_STORE_PASSPHRASE` (or `MATRIX_STORE_PASSPHRASE_FILE`) encrypts the
+store's contents with a key derived from the passphrase. The access token in
+the session file is not covered by it, so still protect that file, or put
+both on an encrypted volume.
+
+A store can't change between unencrypted and encrypted in place, and the
+server refuses, rather than risk a mixed store, when:
+
+- **a passphrase is set for a store created without one.** To switch, start
+  once without the passphrase and run `logout` (or delete the store and session
+  file), then log in with it set. That creates a new device: run
+  `restore_key_backup` afterwards to read older history.
+- **no passphrase, or the wrong one, is set for an encrypted store.** The store
+  is left untouched, and logins that would replace it are refused too, so a
+  mistyped passphrase never costs the device its keys.
+
+A passphrase can't be changed or recovered: losing it means starting again on
+a new device.
 
 ### Reading messages sent before this device existed
 
@@ -402,6 +435,8 @@ release tag (`X.Y.Z`, `X.Y`, and `latest` for non-prereleases):
 ```sh
 docker run --rm -p 8000:8000 -v matrix-mcp-data:/data \
   -e MATRIX_HOMESERVER=https://matrix.org \
+  -e MATRIX_STORE_PASSPHRASE_FILE=/run/secrets/store-passphrase \
+  -v "$PWD/store-passphrase:/run/secrets/store-passphrase:ro" \
   ghcr.io/qechris/matrix-mcp:latest
 # SSE/streamable-HTTP MCP endpoint: http://localhost:8000/mcp
 ```

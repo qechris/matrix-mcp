@@ -32,6 +32,10 @@ matrix-sdk = { version = "=0.19.1", default-features = false, features = [
     "bundled-sqlite",
     "sso-login",
 ] }
+# Checks MATRIX_STORE_PASSPHRASE against an existing store before anything
+# can discard it. Pinned to the same release as matrix-sdk, which uses it to
+# encrypt the SQLite store.
+matrix-sdk-store-encryption = "=0.19.1"
 tokio = { version = "1", features = [
     "macros",
     "rt-multi-thread",

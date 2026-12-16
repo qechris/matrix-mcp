@@ -1924,6 +1924,7 @@ dependencies = [
  "anyhow",
  "axum",
  "matrix-sdk",
+ "matrix-sdk-store-encryption",
  "mime_guess",
  "rmcp",
  "serde",
