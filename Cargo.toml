@@ -24,7 +24,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 # Official Matrix Rust SDK. rustls (aws-lc-rs backend) for TLS, markdown for formatted messages,
 # end-to-end encryption with automatic room-key forwarding, and a bundled
 # SQLite store so crypto keys and room state persist across restarts.
-matrix-sdk = { version = "=0.19.1", default-features = false, features = [
+matrix-sdk = { version = "=0.21.0", default-features = false, features = [
     "rustls-aws-lc-rs",
     "markdown",
     "e2e-encryption",
