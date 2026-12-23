@@ -157,7 +157,10 @@ without needing another session online — see
 | `continue_device_verification` | Continue an in-progress device verification, fetching the emoji once the other session has accepted. |
 | `confirm_device_verification` | Confirm the emoji match, completing device verification and cross-signing. |
 | `cancel_device_verification` | Abort an in-progress device verification. |
-| `list_rooms`    | List joined rooms with id, name, topic, and encryption state. |
+| `list_rooms`    | List joined rooms with id, name, topic, encryption state, and whether each is a space. |
+| `list_invites`  | List rooms this account has been invited to but not joined, with the inviter and whether it is a DM. |
+| `get_space_children` | List the rooms inside a space (including nested spaces), joined or not, with join rule and a `joined` flag. |
+| `auto_join`     | Accept invites from `MATRIX_AUTO_JOIN_INVITERS` (never DMs) and join the rooms inside `MATRIX_AUTO_JOIN_SPACES`, up to 10 rooms per run. |
 | `send_message`  | Send a text message to a room (plain text or Markdown), optionally as a rich reply — replies to a message in a thread stay in that thread. |
 | `edit_message`  | Edit a previously-sent message (sender only). |
 | `redact_event`  | Redact (delete) a message, or a reaction to un-react. |
@@ -197,6 +200,9 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_STORE_PATH`  | Directory for the SQLite crypto/state store, where E2EE keys and room state persist (default: a `store` directory next to the session file). |
 | `MATRIX_AUTO_CROSS_SIGNING` | `1` makes login create a cross-signing identity for accounts that have none. Off by default; meant for dedicated bot accounts. |
 | `MATRIX_VERIFICATION_TIMEOUT` | Seconds each interactive device-verification poll (`start_device_verification`/`continue_device_verification`) waits for the other session before returning `pending` (default `35`). |
+| `MATRIX_AUTO_JOIN`   | Run `auto_join` in the background: `true` runs it every 60 seconds, a number sets the interval in seconds (at least 30). Needs one of the two lists below. Off by default. |
+| `MATRIX_AUTO_JOIN_INVITERS` | Comma-separated users whose invites `auto_join` accepts: `@user:server`, or `@*:server` for a whole homeserver. DM invites are never accepted. Without it, no invites are accepted. |
+| `MATRIX_AUTO_JOIN_SPACES` | Comma-separated room ids of spaces whose rooms `auto_join` joins, nested spaces included. Rooms that fail to join are not retried until restart. |
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |
 | `MATRIX_MCP_PATH`    | URL path for the HTTP/SSE endpoint (default `/mcp`). |
