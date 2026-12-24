@@ -64,8 +64,10 @@ COPY --from=builder /usr/local/bin/matrix-mcp /usr/local/bin/matrix-mcp
 # server is reachable from outside the container. The MCP endpoint is served at
 # MATRIX_MCP_PATH (/mcp) on port 8000; it has no authentication of its own, so
 # operators must front it with auth/TLS before exposing it to untrusted
-# networks. Persist the encrypted SQLite crypto/state store and the session
-# file under /data so they survive restarts.
+# networks. Persist the SQLite crypto/state store and the session file under
+# /data so they survive restarts. The store is only encrypted at rest when
+# MATRIX_STORE_PASSPHRASE or MATRIX_STORE_PASSPHRASE_FILE is set (for example
+# to a Docker secret under /run/secrets).
 ENV MATRIX_MCP_TRANSPORT=sse \
     MATRIX_MCP_ADDRESS=0.0.0.0:8000 \
     MATRIX_MCP_PATH=/mcp \
@@ -75,7 +77,8 @@ ENV MATRIX_MCP_TRANSPORT=sse \
 
 # Persistent data directory, owned by the non-root user so the server can write
 # its store/session even when /data is a fresh (root-owned) volume mount point.
-RUN mkdir -p /data/store && chown -R matrix:matrix /data
+# Owner-only: the session file holds the access token, the store the keys.
+RUN mkdir -p /data/store && chown -R matrix:matrix /data && chmod 700 /data /data/store
 VOLUME ["/data"]
 
 EXPOSE 8000

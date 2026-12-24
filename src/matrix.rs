@@ -119,6 +119,8 @@ pub struct MatrixManager {
     device_name: String,
     session_path: PathBuf,
     store_path: PathBuf,
+    /// Passphrase the SQLite store is encrypted with, if any.
+    store_passphrase: Option<String>,
     verification_timeout: std::time::Duration,
     client: RwLock<Option<Client>>,
     /// Bumped every time `client` is replaced, so the keyword watcher can tell
@@ -147,6 +149,8 @@ impl MatrixManager {
     /// * `MATRIX_SESSION_FILE`- where to persist the session (default under XDG state dir)
     /// * `MATRIX_STORE_PATH`  - directory for the SQLite crypto/state store
     ///   (default: a `store` directory next to the session file)
+    /// * `MATRIX_STORE_PASSPHRASE` / `MATRIX_STORE_PASSPHRASE_FILE` - encrypt
+    ///   the store with this passphrase, given inline or read from a file
     /// * `MATRIX_VERIFICATION_TIMEOUT` - seconds each interactive
     ///   device-verification poll waits for the other device (default 35)
     pub fn from_env() -> Result<Self> {
@@ -166,6 +170,7 @@ impl MatrixManager {
         let store_path = non_empty("MATRIX_STORE_PATH")
             .map(PathBuf::from)
             .unwrap_or_else(|| default_store_path(&session_path));
+        let store_passphrase = store_passphrase_from_env()?;
         let verification_timeout = non_empty("MATRIX_VERIFICATION_TIMEOUT")
             .and_then(|s| s.parse::<u64>().ok())
             .map(std::time::Duration::from_secs)
@@ -181,6 +186,7 @@ impl MatrixManager {
             device_name,
             session_path,
             store_path,
+            store_passphrase,
             verification_timeout,
             client: RwLock::new(None),
             client_generation: std::sync::atomic::AtomicU64::new(0),
@@ -194,10 +200,16 @@ impl MatrixManager {
     /// SQLite store so end-to-end encryption keys and room state survive
     /// restarts.
     async fn build_client(&self, homeserver: &str) -> Result<Client> {
-        let _ = tokio::fs::create_dir_all(&self.store_path).await;
-        Client::builder()
+        self.check_store().await?;
+        create_private_dir(&self.store_path)
+            .await
+            .with_context(|| format!("creating store directory {}", self.store_path.display()))?;
+        // The directory is dedicated to the store, so tighten it even when it
+        // already existed: the SQLite files inside hold the device's keys.
+        set_private_mode(&self.store_path, 0o700).await;
+        let client = Client::builder()
             .homeserver_url(homeserver)
-            .sqlite_store(&self.store_path, None)
+            .sqlite_store(&self.store_path, self.store_passphrase.as_deref())
             // Without a cross-signing identity, other clients can't tie this
             // device to its owner and flag every message it sends ("encrypted
             // by a device not verified by its owner"). With this set, a
@@ -209,8 +221,91 @@ impl MatrixManager {
                 ..Default::default()
             })
             .build()
+            .await;
+        let client = match client {
+            Ok(client) => client,
+            Err(e) if self.store_passphrase.is_some() => {
+                return Err(e).with_context(|| {
+                    format!(
+                        "failed to open the encrypted store at {} - check MATRIX_STORE_PASSPHRASE",
+                        self.store_path.display()
+                    )
+                })
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to build client for homeserver {homeserver}"))
+            }
+        };
+        self.write_store_marker().await?;
+        Ok(client)
+    }
+
+    /// Refuse to open or discard a store that the configured passphrase does
+    /// not fit.
+    ///
+    /// matrix-sdk does not detect this itself: given a passphrase, it opens a
+    /// store written without one and mixes encrypted rows in with the
+    /// plaintext ones, and without a passphrase it cannot read an encrypted
+    /// one. A wrong passphrase must also be caught before a login discards the
+    /// store as unusable, or a typo would cost the device its keys.
+    async fn check_store(&self) -> Result<()> {
+        if !store_has_databases(&self.store_path).await {
+            // A marker left without its databases describes nothing; drop it
+            // so the new store gets one matching the current passphrase.
+            let _ = tokio::fs::remove_file(self.store_path.join(STORE_MARKER)).await;
+            return Ok(());
+        }
+        let marker = read_store_marker(&self.store_path).await?;
+        let check = marker.and_then(|m| m.passphrase_check);
+        match (&self.store_passphrase, check) {
+            (None, None) => Ok(()),
+            (Some(passphrase), Some(check)) => {
+                matrix_sdk_store_encryption::StoreCipher::import(passphrase, &check)
+                    .map(|_| ())
+                    .map_err(|_| {
+                        anyhow!(
+                            "MATRIX_STORE_PASSPHRASE does not unlock the store at {}. Set the \
+                             passphrase it was created with; the store is left untouched.",
+                            self.store_path.display()
+                        )
+                    })
+            }
+            (Some(_), None) => Err(anyhow!(
+                "the store at {} was created without a passphrase and cannot be encrypted in \
+                 place. Either unset MATRIX_STORE_PASSPHRASE, or start once without it and run \
+                 `logout` (or delete the store and session file), then log in again with the \
+                 passphrase set: this creates a new device, so restore the key backup afterwards.",
+                self.store_path.display()
+            )),
+            (None, Some(_)) => Err(anyhow!(
+                "the store at {} is encrypted: set MATRIX_STORE_PASSPHRASE or \
+                 MATRIX_STORE_PASSPHRASE_FILE to the passphrase it was created with",
+                self.store_path.display()
+            )),
+        }
+    }
+
+    /// Record whether the store is encrypted, with a value that confirms the
+    /// passphrase, once matrix-sdk has opened it. Written only for a new
+    /// store, so the check value always matches the passphrase it was made
+    /// with.
+    async fn write_store_marker(&self) -> Result<()> {
+        if read_store_marker(&self.store_path).await?.is_some() {
+            return Ok(());
+        }
+        let passphrase_check = match &self.store_passphrase {
+            Some(passphrase) => Some(
+                matrix_sdk_store_encryption::StoreCipher::new()
+                    .and_then(|c| c.export(passphrase))
+                    .map_err(|e| anyhow!("creating the store passphrase check: {e}"))?,
+            ),
+            None => None,
+        };
+        let data = serde_json::to_vec_pretty(&StoreMarker { passphrase_check })?;
+        write_private_file(&self.store_path.join(STORE_MARKER), &data)
             .await
-            .with_context(|| format!("failed to build client for homeserver {homeserver}"))
+            .context("writing store marker")
     }
 
     /// Log in with a username and password, persist the session, and run an
@@ -415,6 +510,9 @@ impl MatrixManager {
         if !self.session_path.exists() {
             return Ok(false);
         }
+        // Session files from earlier versions were written with the default
+        // umask, often readable by every user on the host.
+        set_private_mode(&self.session_path, 0o600).await;
         let data = tokio::fs::read_to_string(&self.session_path)
             .await
             .with_context(|| format!("reading session file {}", self.session_path.display()))?;
@@ -501,10 +599,11 @@ impl MatrixManager {
             session,
         };
         if let Some(parent) = self.session_path.parent() {
-            let _ = tokio::fs::create_dir_all(parent).await;
+            let _ = create_private_dir(parent).await;
         }
         let data = serde_json::to_string_pretty(&persisted)?;
-        tokio::fs::write(&self.session_path, data)
+        // The file holds the access token: owner-only, and written whole.
+        write_private_file(&self.session_path, data.as_bytes())
             .await
             .with_context(|| format!("writing session file {}", self.session_path.display()))?;
         Ok(())
@@ -599,6 +698,9 @@ impl MatrixManager {
     /// "the account in the store doesn't match".
     async fn discard_state_for_new_device(&self) -> Result<()> {
         self.ensure_logged_out().await?;
+        // A store the passphrase does not fit was never opened, so it isn't
+        // known to be stale: keep it rather than lose its keys to a typo.
+        self.check_store().await?;
         self.clear_local_state().await;
         Ok(())
     }
@@ -636,6 +738,11 @@ impl MatrixManager {
                 if let Err(e) = tokio::fs::remove_file(entry.path()).await {
                     tracing::warn!("could not remove {}: {e}", entry.path().display());
                 }
+            }
+        }
+        if let Err(e) = tokio::fs::remove_file(self.store_path.join(STORE_MARKER)).await {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("could not remove store marker: {e}");
             }
         }
         // Succeeds only if nothing else lives there.
@@ -2024,6 +2131,126 @@ fn default_session_path() -> PathBuf {
 
 /// Default location for the SQLite crypto/state store: a `store` directory
 /// alongside the session file.
+/// File in the store directory recording whether the store is encrypted.
+/// Named so that `clear_local_state`'s `matrix-sdk-` filter never matches it.
+const STORE_MARKER: &str = "matrix-mcp-store.json";
+
+#[derive(Serialize, Deserialize)]
+struct StoreMarker {
+    /// A random key exported under the store passphrase, so a passphrase can
+    /// be checked without opening the store. `None` for an unencrypted store.
+    passphrase_check: Option<Vec<u8>>,
+}
+
+/// Read the store passphrase from `MATRIX_STORE_PASSPHRASE`, or from the file
+/// named by `MATRIX_STORE_PASSPHRASE_FILE` (for Docker or systemd secrets).
+fn store_passphrase_from_env() -> Result<Option<String>> {
+    let inline = std::env::var("MATRIX_STORE_PASSPHRASE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let file = std::env::var("MATRIX_STORE_PASSPHRASE_FILE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let passphrase = match (inline, file) {
+        (Some(_), Some(_)) => {
+            return Err(anyhow!(
+                "set only one of MATRIX_STORE_PASSPHRASE and MATRIX_STORE_PASSPHRASE_FILE"
+            ))
+        }
+        (Some(p), None) => p,
+        (None, Some(path)) => {
+            let data = std::fs::read_to_string(&path)
+                .with_context(|| format!("reading MATRIX_STORE_PASSPHRASE_FILE {path}"))?;
+            // Secret files usually end with a newline that isn't part of it.
+            data.trim_end_matches(['\r', '\n']).to_string()
+        }
+        (None, None) => return Ok(None),
+    };
+    if passphrase.is_empty() {
+        return Err(anyhow!("the store passphrase is empty"));
+    }
+    Ok(Some(passphrase))
+}
+
+/// Whether matrix-sdk has created any of its databases in `dir`.
+async fn store_has_databases(dir: &std::path::Path) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return false;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("matrix-sdk-") && name.ends_with(".sqlite3") {
+            return true;
+        }
+    }
+    false
+}
+
+/// The store marker, or `None` when there is none: a new store, or one made
+/// before markers existed, which was always unencrypted.
+async fn read_store_marker(dir: &std::path::Path) -> Result<Option<StoreMarker>> {
+    let path = dir.join(STORE_MARKER);
+    match tokio::fs::read(&path).await {
+        Ok(data) => serde_json::from_slice(&data)
+            .map(Some)
+            .with_context(|| format!("parsing store marker {}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading store marker {}", path.display())),
+    }
+}
+
+/// Create `dir` and any missing parents, readable by the owner only. Modes of
+/// directories that already exist are left alone.
+async fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(dir).await
+}
+
+/// Restrict an existing file or directory to `mode`, if it allows more.
+/// Best-effort: a failure is logged, not returned.
+#[allow(unused_variables)]
+async fn set_private_mode(path: &std::path::Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let Ok(meta) = tokio::fs::metadata(path).await else {
+            return;
+        };
+        if meta.permissions().mode() & 0o077 == 0 {
+            return;
+        }
+        match tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).await {
+            Ok(()) => tracing::info!("restricted permissions on {}", path.display()),
+            Err(e) => tracing::warn!("could not restrict permissions on {}: {e}", path.display()),
+        }
+    }
+}
+
+/// Write `data` to `path` as an owner-only file, through a temporary file and
+/// a rename so that a crash never leaves it half-written.
+async fn write_private_file(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = path.with_file_name(tmp_name);
+    let _ = tokio::fs::remove_file(&tmp).await;
+
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(&tmp).await?;
+    file.write_all(data).await?;
+    file.sync_all().await?;
+    drop(file);
+    tokio::fs::rename(&tmp, path).await
+}
+
 fn default_store_path(session_path: &std::path::Path) -> PathBuf {
     session_path
         .parent()
