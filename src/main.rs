@@ -14,6 +14,7 @@
 // layout computation past the default query depth limit.
 #![recursion_limit = "256"]
 
+mod auto_join;
 mod matrix;
 mod server;
 mod watch;
@@ -70,11 +71,17 @@ async fn main() -> Result<()> {
         w.clone().spawn(manager.clone());
     }
     let channel = ChannelGate::from_env().map(Arc::new);
+    let auto_join = auto_join::interval_from_env()
+        .and_then(|interval| auto_join::spawn(manager.clone(), interval, watcher.is_some()));
 
-    match transport_kind() {
+    let served = match transport_kind() {
         Transport::Stdio => serve_stdio(manager, watcher, channel).await,
         Transport::Http => serve_http(manager, watcher, channel).await,
+    };
+    if let Some(handle) = auto_join {
+        handle.abort();
     }
+    served
 }
 
 enum Transport {
