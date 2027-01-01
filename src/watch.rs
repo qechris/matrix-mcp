@@ -394,7 +394,7 @@ fn env_flag(name: &str) -> bool {
     )
 }
 
-fn env_list(name: &str) -> Option<Vec<String>> {
+pub fn env_list(name: &str) -> Option<Vec<String>> {
     let raw = std::env::var(name).ok()?;
     let list: Vec<String> = raw
         .split(',')

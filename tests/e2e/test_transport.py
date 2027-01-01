@@ -4,6 +4,7 @@ import os
 import socket
 import subprocess
 import time
+import urllib.error
 import urllib.request
 
 import pytest
@@ -20,9 +21,11 @@ def _free_port():
 
 
 @pytest.fixture
-def sse_server(tmp_path):
+def sse_server(tmp_path, request):
+    """URL of a running server. Indirect parametrization passes extra environment."""
     port = _free_port()
     env = dict(os.environ)
+    env.pop("MATRIX_MCP_ALLOWED_HOSTS", None)
     env.update(
         {
             "MATRIX_MCP_TRANSPORT": "sse",
@@ -33,6 +36,7 @@ def sse_server(tmp_path):
             "RUST_LOG": "matrix_mcp=warn",
         }
     )
+    env.update(getattr(request, "param", {}))
     proc = subprocess.Popen([BIN], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     url = f"http://127.0.0.1:{port}/mcp"
     # Wait for the listener to accept connections.
@@ -50,7 +54,7 @@ def sse_server(tmp_path):
         proc.kill()
 
 
-def _post_initialize(url):
+def _post_initialize(url, host=None):
     body = json.dumps(
         {
             "jsonrpc": "2.0",
@@ -66,6 +70,8 @@ def _post_initialize(url):
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/json")
     req.add_header("Accept", "application/json, text/event-stream")
+    if host:
+        req.add_header("Host", host)
     with urllib.request.urlopen(req, timeout=15) as r:
         return r, r.read().decode()
 
@@ -86,3 +92,60 @@ def test_sse_initialize(sse_server):
     result = json.loads(payloads[0])["result"]
     assert result["serverInfo"]["name"] == "matrix-mcp"
     assert "tools" in result["capabilities"]
+
+
+def _status_for_host(url, host):
+    try:
+        resp, _ = _post_initialize(url, host)
+        return resp.status
+    except urllib.error.HTTPError as e:
+        return e.code
+
+
+@pytest.mark.parametrize(
+    "sse_server",
+    [
+        {},
+        {"MATRIX_MCP_ALLOWED_HOSTS": ""},
+        {"MATRIX_MCP_ALLOWED_HOSTS": " , "},
+        # Not a wildcard: the check can't be switched off.
+        {"MATRIX_MCP_ALLOWED_HOSTS": "*"},
+    ],
+    ids=["unset", "empty", "blank-entries", "star"],
+    indirect=True,
+)
+def test_only_loopback_hosts_by_default(sse_server):
+    for host in ("localhost", "127.0.0.1:8000", "[::1]:8000"):
+        assert _status_for_host(sse_server, host) == 200, host
+    assert _status_for_host(sse_server, "mcp.example.org") == 403
+
+
+@pytest.mark.parametrize(
+    "sse_server",
+    [{"MATRIX_MCP_ALLOWED_HOSTS": " mcp.example.org, ,backend:8000,"}],
+    indirect=True,
+)
+def test_allowed_hosts_extend_the_defaults(sse_server):
+    for host in ("mcp.example.org", "mcp.example.org:8443", "backend:8000"):
+        assert _status_for_host(sse_server, host) == 200, host
+    for host in ("localhost", "127.0.0.1:8000", "[::1]:8000"):
+        assert _status_for_host(sse_server, host) == 200, host
+    # An entry with a port allows only that port; unlisted names stay refused.
+    for host in ("backend", "backend:9000", "other.example.org"):
+        assert _status_for_host(sse_server, host) == 403, host
+
+
+def test_invalid_allowed_host_stops_startup(tmp_path):
+    env = dict(os.environ)
+    env.update(
+        {
+            "MATRIX_MCP_TRANSPORT": "sse",
+            "MATRIX_MCP_ADDRESS": "127.0.0.1:0",
+            "MATRIX_MCP_ALLOWED_HOSTS": "mcp.example.org,backend:80a",
+            "MATRIX_STORE_PATH": str(tmp_path / "store"),
+            "MATRIX_SESSION_FILE": str(tmp_path / "session.json"),
+        }
+    )
+    result = subprocess.run([BIN], env=env, capture_output=True, text=True, timeout=15)
+    assert result.returncode != 0
+    assert "backend:80a" in result.stderr
