@@ -208,6 +208,7 @@ can also authenticate at runtime with the `login` tool.
 | `MATRIX_MCP_TRANSPORT` | Transport to serve: `stdio` (default) or `http`/`sse`. |
 | `MATRIX_MCP_ADDRESS` | Bind address for the HTTP/SSE transport (default `127.0.0.1:8000`). |
 | `MATRIX_MCP_PATH`    | URL path for the HTTP/SSE endpoint (default `/mcp`). |
+| `MATRIX_MCP_ALLOWED_HOSTS` | Comma-separated host names the HTTP/SSE endpoint accepts in the `Host` header, in addition to `localhost`, `127.0.0.1` and `::1`. `mcp.example.org` allows any port, `mcp.example.org:8443` only that one; an invalid entry stops the server at startup. Any other name gets a `403`, which protects against DNS rebinding. |
 | `MATRIX_MCP_WATCH`   | `1` turns on the keyword watcher and the MCP Events extension (see [Keyword events](#keyword-events)). Off by default. |
 | `MATRIX_MCP_CHANNEL` | `1` also pushes matches into Claude Code as channel notifications. Implies `MATRIX_MCP_WATCH`. stdio only. Needs `MATRIX_MCP_CHANNEL_SENDERS`. |
 | `MATRIX_MCP_CHANNEL_SENDERS` | Required for the channel: comma-separated Matrix user ids (`@alice:example.org`) or whole homeservers (`@*:example.org`) whose messages may reach Claude. Without it the channel stays off. |
@@ -451,6 +452,13 @@ The image defaults to the SSE transport bound to `0.0.0.0:8000`, runs as a
 non-root user, and persists the session + encryption store under the `/data`
 volume. The endpoint has no auth of its own — front it with a reverse proxy
 (auth + TLS) before exposing it to untrusted networks.
+
+By default the server accepts only `localhost`, `127.0.0.1` and `::1` in the
+`Host` header and answers anything else with `403 Forbidden: Host header is not
+allowed`. List other names with `-e MATRIX_MCP_ALLOWED_HOSTS=mcp.example.org`.
+What counts is the name that reaches the server: the container's name for
+clients on the same Docker network, or the `Host` your reverse proxy sends,
+which isn't always the public name.
 
 **Available tags:** pushes to `main` produce `:main` and `:edge`; the `:latest`
 (and `:X.Y` / `:X.Y.Z`) tags are only created by a release tag (`vX.Y.Z`), so

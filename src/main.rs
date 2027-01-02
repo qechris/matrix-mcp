@@ -19,9 +19,11 @@ mod matrix;
 mod server;
 mod watch;
 
+use std::net::Ipv6Addr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
+use axum::http::uri::Authority;
 use rmcp::{
     transport::{
         stdio,
@@ -114,6 +116,18 @@ async fn serve_stdio(
     Ok(())
 }
 
+/// Whether `entry` is exactly a host or `host:port`. rmcp drops a port it can't
+/// parse, and an entry without a port allows every port.
+fn is_host_entry(entry: &str) -> bool {
+    entry.parse::<Ipv6Addr>().is_ok()
+        || entry
+            .parse::<Authority>()
+            .is_ok_and(|a| match a.port_u16() {
+                Some(port) => entry == format!("{}:{port}", a.host()),
+                None => entry == a.host(),
+            })
+}
+
 /// Serve over the SSE-based streamable-HTTP transport.
 async fn serve_http(
     manager: Arc<MatrixManager>,
@@ -127,12 +141,22 @@ async fn serve_http(
         std::env::var("MATRIX_MCP_ADDRESS").unwrap_or_else(|_| DEFAULT_HTTP_ADDRESS.to_string());
     let path = std::env::var("MATRIX_MCP_PATH").unwrap_or_else(|_| DEFAULT_HTTP_PATH.to_string());
 
+    // Added to rmcp's loopback defaults: an empty list would accept any host.
+    let mut config = StreamableHttpServerConfig::default();
+    for host in watch::env_list("MATRIX_MCP_ALLOWED_HOSTS").unwrap_or_default() {
+        ensure!(
+            is_host_entry(&host),
+            "MATRIX_MCP_ALLOWED_HOSTS: invalid entry '{host}', expected a host name or host:port"
+        );
+        config.allowed_hosts.push(host);
+    }
+
     // One MatrixServer is created per session, all sharing the same underlying
     // Matrix client/state via the Arc.
     let service = StreamableHttpService::new(
         move || Ok(MatrixServer::new(manager.clone(), watcher.clone(), None)),
         Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
+        config,
     );
 
     let app = axum::Router::new().nest_service(&path, service);
@@ -150,4 +174,33 @@ async fn serve_http(
         .await
         .context("HTTP server error")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_entries() {
+        for ok in [
+            "backend",
+            "MCP.example.org:8443",
+            "192.0.2.1:80",
+            "::1",
+            "[2001:db8::1]",
+            "[2001:db8::1]:8000",
+        ] {
+            assert!(is_host_entry(ok), "{ok}");
+        }
+        for bad in [
+            "backend:",
+            "backend:80a",
+            "backend:65536",
+            "me@backend",
+            "https://backend",
+            "backend/mcp",
+        ] {
+            assert!(!is_host_entry(bad), "{bad}");
+        }
+    }
 }
